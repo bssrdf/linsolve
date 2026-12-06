@@ -46,7 +46,7 @@ public:
         const T* bp = v_[b].data();
         T* rp = v_[r].data();
 #pragma omp parallel for schedule(static) if (n >= kParallelRows)
-        for (long i = 0; i < n; ++i) rp[i] = bp[i] - row_dot(i, xp);
+        for (long i = 0; i < n; ++i) rp[i] = static_cast<T>(static_cast<double>(bp[i]) - row_dot_d(i, xp));
     }
 
     double dot(Slot a, Slot b) {
@@ -88,6 +88,9 @@ public:
 
     // One Gauss-Seidel sweep over the colors in order. Rows of one color are
     // independent: x_i = (b_i - sum_{j != i} a_ij x_j) / a_ii.
+    // Accumulated in double even for float data, matching the CUDA backend
+    // (see k_gs_color in cuda_backend.cu): a float sum loses accuracy to the
+    // large cancellation and stalls float32 GS above 1e-5 on large grids.
     void gs_sweep(Slot x, Slot b) {
         T* xp = v_[x].data();
         const T* bp = v_[b].data();
@@ -97,12 +100,12 @@ public:
 #pragma omp parallel for schedule(static) if (end - beg >= kParallelRows)
             for (long t = beg; t < end; ++t) {
                 const int i = col_.rows[static_cast<size_t>(t)];
-                T s = bp[i];
+                double s = static_cast<double>(bp[i]);
                 for (int k = A_.row_ptr[i]; k < A_.row_ptr[i + 1]; ++k) {
                     const int j = A_.col_idx[k];
-                    if (j != i) s -= A_.values[k] * xp[j];
+                    if (j != i) s -= static_cast<double>(A_.values[k]) * static_cast<double>(xp[j]);
                 }
-                xp[i] = s * invD_[static_cast<size_t>(i)];
+                xp[i] = static_cast<T>(s * static_cast<double>(invD_[static_cast<size_t>(i)]));
             }
         }
     }
@@ -111,6 +114,13 @@ private:
     T row_dot(long i, const T* x) const {
         T s = T(0);
         for (int k = A_.row_ptr[i]; k < A_.row_ptr[i + 1]; ++k) s += A_.values[k] * x[A_.col_idx[k]];
+        return s;
+    }
+    // Same in double (residual: b and A x nearly cancel near convergence).
+    double row_dot_d(long i, const T* x) const {
+        double s = 0.0;
+        for (int k = A_.row_ptr[i]; k < A_.row_ptr[i + 1]; ++k)
+            s += static_cast<double>(A_.values[k]) * static_cast<double>(x[A_.col_idx[k]]);
         return s;
     }
 

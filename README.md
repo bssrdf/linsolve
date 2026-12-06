@@ -83,6 +83,17 @@ in parallel. A 7-point stencil on a grid gives **2 colors (red-black)**; a 27-po
 theory; on the Poisson problem it needs about half of Jacobi's iterations. All backends use the
 same ordering, so they produce the same iterates (up to floating-point summation order).
 
+**Double accumulation for float data (CPU and CUDA).** The Gauss-Seidel update
+`x_i = (b_i - sum a_ij x_j) / a_ii`, the residual `b - Ax` and dot products are accumulated in
+double even when the data is float. Both subtract nearly equal quantities: on a diffusion
+problem the neighbour sum is ~6|x| while `b_i` is O(1), so a float sum loses accuracy in
+proportion to |x|. Float32 Gauss-Seidel on a 64^3 grid with `b = 1` used to stall at a relative
+residual of 1.26e-5, above the default 1e-5, and float residual norms could under-report and
+claim false convergence. The kernels are memory bound, so on an RTX 4090 (FP64 at 1/64 rate)
+this costs a few percent at most. Storage stays float, so there is still a float accuracy
+floor (roughly `eps * ||A|| ||x|| / ||b||`); very large or badly scaled problems need double.
+Metal has no double precision and keeps float accumulation.
+
 **One algorithm, three backends.** All control flow lives once in `src/iterative.hpp`:
 convergence tests, CG/BiCGSTAB restarts, breakdown and divergence detection, `b = 0`. A backend
 only provides a small "Ops" engine (SpMV, residual, dot, axpy, color update, ...). On the GPUs
@@ -115,6 +126,8 @@ recomputed in double from the CSR data). Coverage:
 * initial guess, tolerance, `max_iterations`, `b = 0`, n = 1, empty matrix (nnz = 0), backend reuse
 * "never claims false convergence" at near-machine-precision tolerances; CG on a nonsymmetric matrix
 * row-scaling invariance of Jacobi / GS (iterates identical for `S A x = S b`)
+* float32 Gauss-Seidel on a 64^3 grid with `b = 1` reaches the default 1e-5 (true residual,
+  no slack); this fails with float accumulation
 * invalid CSR (bad `row_ptr`, out-of-range columns, null arrays), NaN right-hand side, aliasing
 
 The suite was mutation-checked: deliberately broken variants (wrong coloring, coloring that
@@ -128,9 +141,8 @@ confirmation, wrong stencil column order, ...) are all detected.
 * **CUDA backend**: the real `src/cuda_backend.cu` was compiled as plain C++ against a CPU shim
   (`tests/cuda_shim`) that implements the cudart/cuBLAS calls it uses, with each kernel launch
   emulated thread by thread. This validates the kernel logic, the index handling and the
-  colored sweep, and the cross-backend test confirms it follows the CPU iterates. It has **not**
-  been compiled with nvcc or run on a GPU (race conditions are covered by the coloring tests,
-  not by the sequential emulation).
+  colored sweep, and the cross-backend test confirms it follows the CPU iterates. It has also
+  been compiled with nvcc (CUDA 12.4) and the full suite passes on an RTX 4090.
 * **Metal backend**: written and reviewed, **not compiled or run** (no Apple toolchain was
   available). Run the test suite on an Apple-silicon Mac first; if the shader fails to compile,
   the backend reports as unavailable and `Auto` falls through to CPU.

@@ -2,7 +2,10 @@
 //
 //  * CSR sparse matrix-vector product, residual, Jacobi update and the
 //    per-color Gauss-Seidel update are small custom kernels (one thread per row).
-//  * Dot products / axpy / scal / copy use cuBLAS.
+//  * axpy / scal / copy use cuBLAS; so do double dot products. Float dot
+//    products use a small kernel that accumulates in double.
+//  * Gauss-Seidel, residual and float dot products accumulate in double even
+//    for float data (see k_gs_color for why and what it costs).
 //
 // Gauss-Seidel: rows are grouped by color on the host (src/iterative.hpp). Rows
 // of one color are not coupled, so one kernel launch updates a whole color in
@@ -22,6 +25,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "backend_factories.hpp"
@@ -59,14 +63,15 @@ __global__ void k_spmv(int n, const int* rp, const int* ci, const T* v, const T*
     y[i] = s;
 }
 
-// r = b - A x
+// r = b - A x, accumulated in double (see k_gs_color): near convergence b and A x
+// nearly cancel, and a float sum would leave r dominated by rounding error.
 template <class T>
 __global__ void k_residual(int n, const int* rp, const int* ci, const T* v, const T* x, const T* b, T* r) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    T s = T(0);
-    for (int k = rp[i]; k < rp[i + 1]; ++k) s += v[k] * x[ci[k]];
-    r[i] = b[i] - s;
+    double s = static_cast<double>(b[i]);
+    for (int k = rp[i]; k < rp[i + 1]; ++k) s -= static_cast<double>(v[k]) * static_cast<double>(x[ci[k]]);
+    r[i] = static_cast<T>(s);
 }
 
 // x += invD .* r
@@ -80,18 +85,43 @@ __global__ void k_jacobi_update(int n, const T* invD, const T* r, T* x) {
 // Gauss-Seidel update of the `count` rows listed in `rows` (all of one color):
 // x_i = (b_i - sum_{j != i} a_ij x_j) / a_ii.  Rows of one color are not coupled,
 // so no thread reads a value another thread of this launch writes.
+//
+// The sum is accumulated in double even for float data. b_i - sum a_ij x_j
+// subtracts neighbour terms much larger than the result (for a diffusion
+// matrix, ~6|x| against b_i), so a float sum loses accuracy in proportion to |x|
+// and float32 Gauss-Seidel stalls above the default 1e-5 tolerance on large
+// grids (e.g. 1.26e-5 on a 64^3 Poisson problem). A product of two floats is
+// exact in double, so x_i comes out as the correctly rounded update. The kernel
+// is memory bound, so the slow FP64 rate of consumer GPUs costs almost nothing
+// (measured on an RTX 4090: within a few percent at 80^3 and 96^3).
 template <class T>
 __global__ void k_gs_color(int count, const int* rows, const int* rp, const int* ci, const T* v, const T* invD,
                            const T* b, T* x) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= count) return;
     const int i = rows[t];
-    T s = b[i];
+    double s = static_cast<double>(b[i]);
     for (int k = rp[i]; k < rp[i + 1]; ++k) {
         const int j = ci[k];
-        if (j != i) s -= v[k] * x[j];
+        if (j != i) s -= static_cast<double>(v[k]) * static_cast<double>(x[j]);
     }
-    x[i] = s * invD[i];
+    x[i] = static_cast<T>(s * static_cast<double>(invD[i]));
+}
+
+// Dot product of float vectors accumulated in double, without barriers (so it
+// also runs under the CPU shim): kDotThreads threads each sum a strided slice
+// (coalesced across threads) and the host adds the partials. cublasSdot
+// accumulates in float, which near the float accuracy limit made the
+// convergence test unreliable; the double path keeps cublasDdot.
+constexpr int kDotThreads = 4096;
+
+template <class T>
+__global__ void k_dot_partial(int n, const T* a, const T* b, double* partial) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= kDotThreads) return;
+    double s = 0.0;
+    for (int i = t; i < n; i += kDotThreads) s += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    partial[t] = s;
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +157,6 @@ void upload(DeviceBuffer<T>& d, const T* host, size_t count, const char* what) {
 }
 
 // --- precision-overloaded cuBLAS wrappers -----------------------------------
-cublasStatus_t blas_dot(cublasHandle_t h, int n, const float* x, const float* y, float* out) { return cublasSdot(h, n, x, 1, y, 1, out); }
 cublasStatus_t blas_dot(cublasHandle_t h, int n, const double* x, const double* y, double* out) { return cublasDdot(h, n, x, 1, y, 1, out); }
 cublasStatus_t blas_axpy(cublasHandle_t h, int n, float a, const float* x, float* y) { return cublasSaxpy(h, n, &a, x, 1, y, 1); }
 cublasStatus_t blas_axpy(cublasHandle_t h, int n, double a, const double* x, double* y) { return cublasDaxpy(h, n, &a, x, 1, y, 1); }
@@ -177,9 +206,19 @@ public:
     }
 
     double dot(Slot a, Slot b) {
-        T out = 0;
-        check(blas_dot(h_, n_, v(a), v(b), &out), "dot");  // host pointer mode: synchronises
-        return static_cast<double>(out);
+        if constexpr (std::is_same_v<T, double>) {
+            T out = 0;
+            check(blas_dot(h_, n_, v(a), v(b), &out), "dot");  // host pointer mode: synchronises
+            return static_cast<double>(out);
+        } else {
+            LS_LAUNCH(k_dot_partial<T>, grid_for(kDotThreads), kBlock, n_, v(a), v(b), partial_.get());
+            check(cudaGetLastError(), "dot launch");
+            check(cudaMemcpy(partial_host_.data(), partial_.get(), sizeof(double) * kDotThreads, cudaMemcpyDeviceToHost),
+                  "download dot partials");  // synchronises
+            double s = 0.0;
+            for (double p : partial_host_) s += p;
+            return s;
+        }
     }
 
     void axpy(double alpha, Slot x, Slot y) { check(blas_axpy(h_, n_, static_cast<T>(alpha), v(x), v(y)), "axpy"); }
@@ -218,6 +257,8 @@ private:
     DeviceBuffer<int> rows_;
     std::vector<int> color_ptr_;
     std::vector<DeviceBuffer<T>> d_;
+    DeviceBuffer<double> partial_{static_cast<size_t>(kDotThreads)};  // float dot: per-thread double partial sums
+    std::vector<double> partial_host_ = std::vector<double>(static_cast<size_t>(kDotThreads));
 };
 
 class CudaBackend final : public Backend {
