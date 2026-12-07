@@ -54,7 +54,7 @@ template <class T> constexpr bool is_f32 = std::is_same_v<T, float>;
 template <class T> const char* prec_name() { return is_f32<T> ? "float" : "double"; }
 
 // Default tolerances the library selects when SolveOptions::tolerance == 0.
-template <class T> constexpr double auto_tol() { return is_f32<T> ? 1e-5 : 1e-10; }
+template <class T> constexpr double auto_tol() { return is_f32<T> ? 1e-4 : 1e-10; }
 // Residuals are recomputed here in double while the backend works in T.
 constexpr double kResidualSlack = 10.0;
 
@@ -353,9 +353,11 @@ static void test_method_ranking(Backend& be) {
     if (!(be.supports(Method::Jacobi) && be.supports(Method::GaussSeidel) && be.supports(Method::ConjugateGradient)))
         return;
     auto p = make_poisson3d<T>(8, 8, 8);
-    auto j = solve(be, p, opts(Method::Jacobi));
-    auto g = solve(be, p, opts(Method::GaussSeidel));
-    auto c = solve(be, p, opts(Method::ConjugateGradient));
+    // Fixed tolerance: the ratios are asymptotic rates, too blurred at the loose float default.
+    auto o = [](Method m) { SolveOptions s = opts(m); s.tolerance = is_f32<T> ? 1e-5 : 1e-10; return s; };
+    auto j = solve(be, p, o(Method::Jacobi));
+    auto g = solve(be, p, o(Method::GaussSeidel));
+    auto c = solve(be, p, o(Method::ConjugateGradient));
     std::printf("    iterations on poisson3d 8^3: jacobi=%d gauss-seidel=%d cg=%d\n", j.info.iterations,
                 g.info.iterations, c.info.iterations);
     CHECK(j.status == Status::Ok && g.status == Status::Ok && c.status == Status::Ok);
@@ -399,21 +401,23 @@ static void test_matches_cpu_reference(Backend& be, Method m) {
 // Regression: float32 Gauss-Seidel on a large grid with b = 1 (the demo problem,
 // 64^3, reaction 0.01). With float accumulation the update x_i = (b_i - sum)/a_ii
 // cancels terms ~6|x| ~ 500 against b_i = 1 and the iteration stalled at a true
-// relative residual of ~1.26e-5, above the default 1e-5, on CPU and CUDA alike.
-// The tolerance is checked strictly (no slack): the old floor is only 26% above it.
+// relative residual of ~1.26e-5, above 1e-5 (the float default at the time), on CPU
+// and CUDA alike. The tolerance is set to 1e-5 explicitly and checked strictly (no slack): the old floor is only 26% above it.
 // Metal has no double precision, so it keeps float accumulation and is skipped.
 template <class T>
 static void test_float_gs_large_grid(Backend& be) {
     if (!is_f32<T> || !be.supports(Method::GaussSeidel) || be.type() == BackendType::Metal) return;
     auto p = finish<T>(rows_stencil7(64, 64, 64, 0, 0, 0, 0.01), std::vector<double>(64 * 64 * 64, 0.0));
     std::fill(p.b.begin(), p.b.end(), T(1));
-    auto r = solve(be, p, opts(Method::GaussSeidel));
+    SolveOptions o = opts(Method::GaussSeidel);
+    o.tolerance = 1e-5;
+    auto r = solve(be, p, o);
     const double rr = rel_residual(p, r.x);
     std::printf("    gauss-seidel  float 64^3 b=1 -> %s, iters=%d, true residual=%.2e\n", to_string(r.status),
                 r.info.iterations, rr);
     CHECK_MSG(r.status == Status::Ok, "status %s, solver residual %.3e", to_string(r.status),
               r.info.relative_residual);
-    CHECK_MSG(rr <= 1.0e-5 * (1 + 1e-6), "true residual %.3e above the default float tolerance", rr);
+    CHECK_MSG(rr <= 1.0e-5 * (1 + 1e-6), "true residual %.3e above the 1e-5 tolerance", rr);
 }
 
 // Independent normwise backward error ||b - Ax|| / (||A|| ||x|| + ||b||), all in double,

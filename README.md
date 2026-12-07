@@ -57,7 +57,7 @@ Solver solver;                                   // best available: CUDA -> Meta
 std::vector<double> b(A.n), x(A.n);
 SolveOptions opts;
 opts.method    = Method::BiCGSTAB;               // default is ConjugateGradient
-opts.tolerance = 1e-8;                           // ||b-Ax|| <= tol * ||b||   (0 = auto: 1e-10 double, 1e-5 float)
+opts.tolerance = 1e-8;                           // ||b-Ax|| <= tol * ||b||   (0 = auto: 1e-10 double, 1e-4 float)
 SolveInfo info;                                  // iterations, relative_residual, backward_error, stagnated
 
 Status s = solver.solve(A.view(), b.data(), x.data(), opts, &info);
@@ -67,6 +67,9 @@ if (s == Status::NotConverged) { /* x holds the last iterate */ }
 
 * Options: `max_iterations` (0 = auto; **set it explicitly if you are unsure the method suits your matrix**),
   `use_initial_guess` (read `x` as the starting point, e.g. the previous time step).
+* The float default tolerance is 1e-4. A float solution cannot have a smaller relative residual than
+  roughly `eps * ||A|| ||x|| / ||b||`; on the demo problem (`b = 1`) that is ~1e-5 from 96^3 up
+  (the exact solution rounded to float has 1.13e-5 at 128^3), so 1e-5 would fail at random there.
 * `criterion = StopCriterion::BackwardError` stops on the normwise backward error
   `||b-Ax|| <= tol * (||A|| ||x|| + ||b||)` instead of `||b-Ax|| <= tol * ||b||`: "x exactly solves a
   system within a relative `tol` of the given one". It stays attainable in float on any grid
@@ -99,7 +102,7 @@ same ordering, so they produce the same iterates (up to floating-point summation
 double even when the data is float. Both subtract nearly equal quantities: on a diffusion
 problem the neighbour sum is ~6|x| while `b_i` is O(1), so a float sum loses accuracy in
 proportion to |x|. Float32 Gauss-Seidel on a 64^3 grid with `b = 1` used to stall at a relative
-residual of 1.26e-5, above the default 1e-5, and float residual norms could under-report and
+residual of 1.26e-5, above a 1e-5 tolerance, and float residual norms could under-report and
 claim false convergence. The kernels are memory bound, so on an RTX 4090 (FP64 at 1/64 rate)
 this costs a few percent at most. Storage stays float, so there is still a float accuracy
 floor (roughly `eps * ||A|| ||x|| / ||b||`); very large or badly scaled problems need double.
@@ -141,7 +144,7 @@ recomputed in double from the CSR data). Coverage:
 * initial guess, tolerance, `max_iterations`, `b = 0`, n = 1, empty matrix (nnz = 0), backend reuse
 * "never claims false convergence" at near-machine-precision tolerances; CG on a nonsymmetric matrix
 * row-scaling invariance of Jacobi / GS (iterates identical for `S A x = S b`)
-* float32 Gauss-Seidel on a 64^3 grid with `b = 1` reaches the default 1e-5 (true residual,
+* float32 Gauss-Seidel on a 64^3 grid with `b = 1` reaches a 1e-5 tolerance (true residual,
   no slack); this fails with float accumulation
 * backward-error criterion for every method (reported and recomputed backward error, never more
   iterations than the relative criterion), float 48^3 where only the backward error can reach

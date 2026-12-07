@@ -89,7 +89,7 @@ __global__ void k_jacobi_update(int n, const T* invD, const T* r, T* x) {
 // The sum is accumulated in double even for float data. b_i - sum a_ij x_j
 // subtracts neighbour terms much larger than the result (for a diffusion
 // matrix, ~6|x| against b_i), so a float sum loses accuracy in proportion to |x|
-// and float32 Gauss-Seidel stalls above the default 1e-5 tolerance on large
+// and float32 Gauss-Seidel stalls above a 1e-5 tolerance on large
 // grids (e.g. 1.26e-5 on a 64^3 Poisson problem). A product of two floats is
 // exact in double, so x_i comes out as the correctly rounded update. The kernel
 // is memory bound, so the slow FP64 rate of consumer GPUs costs almost nothing

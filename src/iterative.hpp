@@ -38,7 +38,7 @@ inline int num_vectors(Method m) { return m == Method::BiCGSTAB ? static_cast<in
 
 template <class T>
 constexpr double default_tolerance() {
-    return std::is_same_v<T, float> ? 1e-5 : 1e-10;
+    return std::is_same_v<T, float> ? 1e-4 : 1e-10;
 }
 
 inline int default_max_iterations(Method m, int n) {

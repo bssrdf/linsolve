@@ -77,7 +77,8 @@ enum class StopCriterion {
 struct SolveOptions {
     Method method = Method::ConjugateGradient;
     // Convergence threshold for `criterion`.
-    // 0 selects a default for the precision: 1e-10 (double), 1e-5 (float).
+    // 0 selects a default for the precision: 1e-10 (double), 1e-4 (float; 1e-5 is at the float
+    // accuracy limit of large grids, see BackwardError).
     double tolerance = 0.0;
     StopCriterion criterion = StopCriterion::RelativeResidual;
     // 0 selects a default: min(10*n + 100, 100000) for CG / BiCGSTAB, 100000 for Jacobi / Gauss-Seidel.
