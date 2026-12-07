@@ -28,6 +28,7 @@ cmake -S . -B build
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/linsolve_demo 64 auto auto double 5     # N, backend, method, precision, advection
+./build/linsolve_demo 128 auto gs float 0 backward 1e-6   # ..., criterion (relative|backward), tolerance
 ```
 
 CMake options (`AUTO` = build it if the toolchain is found):
@@ -57,7 +58,7 @@ std::vector<double> b(A.n), x(A.n);
 SolveOptions opts;
 opts.method    = Method::BiCGSTAB;               // default is ConjugateGradient
 opts.tolerance = 1e-8;                           // ||b-Ax|| <= tol * ||b||   (0 = auto: 1e-10 double, 1e-5 float)
-SolveInfo info;                                  // iterations, relative_residual
+SolveInfo info;                                  // iterations, relative_residual, backward_error, stagnated
 
 Status s = solver.solve(A.view(), b.data(), x.data(), opts, &info);
 if (s == Status::Breakdown)    { /* CG: not SPD; BiCGSTAB: breakdown; Jacobi/GS: zero diagonal */ }
@@ -66,6 +67,16 @@ if (s == Status::NotConverged) { /* x holds the last iterate */ }
 
 * Options: `max_iterations` (0 = auto; **set it explicitly if you are unsure the method suits your matrix**),
   `use_initial_guess` (read `x` as the starting point, e.g. the previous time step).
+* `criterion = StopCriterion::BackwardError` stops on the normwise backward error
+  `||b-Ax|| <= tol * (||A|| ||x|| + ||b||)` instead of `||b-Ax|| <= tol * ||b||`: "x exactly solves a
+  system within a relative `tol` of the given one". It stays attainable in float on any grid
+  size, but is much looser at the same `tol` when the solution is large (on the 128^3 demo
+  problem, backward error 1e-6 is a relative residual of ~8e-4), so pick `tol` for it
+  (e.g. 1e-6 float, 1e-14 double). Costs one extra dot product per iteration.
+* `stagnation_window` (default 1000; 0 disables): a solve whose true residual stops improving
+  ends early with `NotConverged`, `info.stagnated = true` and a message saying so, instead of
+  running to `max_iterations`. This is what a tolerance below the floating-point accuracy limit
+  of the problem looks like. `info.backward_error` is reported for either criterion.
 * CSR: 32-bit indices, columns need not be sorted, duplicate entries are summed.
 * `Solver(BackendType::CPU)` etc. pins a backend; `LINSOLVE_BACKEND=cpu|cuda|metal` overrides `Auto`.
 * `Solver` falls back to CPU for double precision on Metal; `solver.last_backend_used()` tells you where it ran.
@@ -104,6 +115,10 @@ the matrix and vectors stay resident for the whole solve; only dot-product scala
   updated residuals drift in finite precision, so when they claim convergence the true residual
   is recomputed and the method restarts if they disagree. A solve that cannot reach the
   requested tolerance reports `NotConverged` rather than `Ok`.
+* Stagnation detection: Jacobi / GS stop when the best true residual has not improved by 0.1%
+  within `stagnation_window` iterations; CG / BiCGSTAB stop after 5 consecutive restarts (true
+  residual failed to confirm the recursive one) without such an improvement. An unreachable
+  tolerance therefore costs ~1000 extra iterations, not 100000.
 * Non-finite residuals are reported as divergence; breakdowns (`p^T A p <= 0` in CG, vanishing
   `rho`/`omega` in BiCGSTAB, zero diagonal in Jacobi/GS) are reported as `Status::Breakdown`.
 
@@ -128,6 +143,10 @@ recomputed in double from the CSR data). Coverage:
 * row-scaling invariance of Jacobi / GS (iterates identical for `S A x = S b`)
 * float32 Gauss-Seidel on a 64^3 grid with `b = 1` reaches the default 1e-5 (true residual,
   no slack); this fails with float accumulation
+* backward-error criterion for every method (reported and recomputed backward error, never more
+  iterations than the relative criterion), float 48^3 where only the backward error can reach
+  1e-6; stagnation on unreachable tolerances, `stagnation_window = 0` running to `max_iterations`,
+  and no false stagnation on steady linear convergence with a 20-iteration window
 * invalid CSR (bad `row_ptr`, out-of-range columns, null arrays), NaN right-hand side, aliasing
 
 The suite was mutation-checked: deliberately broken variants (wrong coloring, coloring that

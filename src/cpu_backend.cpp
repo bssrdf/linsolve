@@ -162,7 +162,7 @@ private:
             Status s = prepare(A, o, sys, err);
             if (s != Status::Ok) return fail(s, err);
             CpuOps<T> ops(sys, num_vectors(o.method));
-            s = drive<T>(ops, o, A.n, b, x, info, err);
+            s = drive<T>(ops, o, A.n, sys.anorm, b, x, info, err);
             return s == Status::Ok ? ok() : fail(s, err);
         } catch (const std::exception& e) {
             return fail(Status::BackendError, e.what());

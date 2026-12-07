@@ -334,7 +334,7 @@ protected:
                 Status s = prepare(A, o, sys, err);
                 if (s != Status::Ok) return fail(s, err);
                 MetalOps ops(ctx_, sys, num_vectors(o.method));
-                s = drive<float>(ops, o, A.n, b, x, info, err);
+                s = drive<float>(ops, o, A.n, sys.anorm, b, x, info, err);
                 return s == Status::Ok ? ok() : fail(s, err);
             } catch (const std::exception& e) {
                 return fail(Status::BackendError, e.what());

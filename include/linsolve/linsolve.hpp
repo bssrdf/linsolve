@@ -58,13 +58,36 @@ struct CsrMatrix {
     const T* values = nullptr;       // nnz entries
 };
 
+// What "converged" means. The test is always made on the true residual b - A x.
+enum class StopCriterion {
+    // ||b - A x||_2 <= tolerance * ||b||_2  (default).
+    RelativeResidual,
+    // Normwise backward error: ||b - A x||_2 <= tolerance * (||A|| ||x||_2 + ||b||_2), i.e. x
+    // solves a system whose A and b differ from the given ones by a relative amount <= tolerance
+    // (Rigal-Gaches). It scales with the size of x, so it stays attainable when the solution is
+    // large: the lowest value floating point can reach is a small multiple of the unit roundoff
+    // (float ~1e-7) on any grid, whereas the relative residual reachable in float grows with
+    // ||A|| ||x|| / ||b|| (e.g. a 7-point stencil on a 96^3 grid with b = 1 is near 1e-5).
+    // Much looser than RelativeResidual at the same tolerance when ||A|| ||x|| >> ||b||; choose
+    // the tolerance accordingly (e.g. 1e-6 for float, 1e-14 for double). ||A|| is estimated as
+    // sqrt(||A||_1 ||A||_inf) >= ||A||_2. Costs one extra dot product per iteration.
+    BackwardError
+};
+
 struct SolveOptions {
     Method method = Method::ConjugateGradient;
-    // Stop when ||b - A x||_2 <= tolerance * ||b||_2.
+    // Convergence threshold for `criterion`.
     // 0 selects a default for the precision: 1e-10 (double), 1e-5 (float).
     double tolerance = 0.0;
+    StopCriterion criterion = StopCriterion::RelativeResidual;
     // 0 selects a default: min(10*n + 100, 100000) for CG / BiCGSTAB, 100000 for Jacobi / Gauss-Seidel.
     int max_iterations = 0;
+    // Stop early with Status::NotConverged (SolveInfo::stagnated = true) once the true residual
+    // has stopped improving: for Jacobi / Gauss-Seidel, no 0.1% improvement of the best residual
+    // within this many iterations; for CG / BiCGSTAB, 5 consecutive restarts from the true
+    // residual without such an improvement. This is how a tolerance below the floating-point
+    // accuracy limit of the problem shows up. 0 disables (iterate to max_iterations).
+    int stagnation_window = 1000;
     // If true, x is read as the starting point; otherwise iteration starts at 0.
     bool use_initial_guess = false;
 };
@@ -72,6 +95,8 @@ struct SolveOptions {
 struct SolveInfo {
     int iterations = 0;              // iterations performed
     double relative_residual = 0.0;  // ||b - A x||_2 / ||b||_2 at the returned x
+    double backward_error = 0.0;     // ||b - A x||_2 / (||A|| ||x||_2 + ||b||_2) at the returned x
+    bool stagnated = false;          // stopped because the residual stopped improving
 };
 
 const char* to_string(BackendType t);

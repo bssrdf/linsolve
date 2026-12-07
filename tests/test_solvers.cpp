@@ -416,6 +416,129 @@ static void test_float_gs_large_grid(Backend& be) {
     CHECK_MSG(rr <= 1.0e-5 * (1 + 1e-6), "true residual %.3e above the default float tolerance", rr);
 }
 
+// Independent normwise backward error ||b - Ax|| / (||A|| ||x|| + ||b||), all in double,
+// with ||A|| estimated as sqrt(||A||_1 ||A||_inf) like the library documents.
+template <class T>
+static double backward_error(const Problem<T>& p, const std::vector<T>& x) {
+    std::vector<double> col(static_cast<size_t>(p.n), 0.0);
+    double row_max = 0, rr = 0, xx = 0, bb = 0;
+    for (int i = 0; i < p.n; ++i) {
+        double s = 0, rs = 0;
+        for (int k = p.rp[i]; k < p.rp[i + 1]; ++k) {
+            s += double(p.val[k]) * double(x[p.ci[k]]);
+            rs += std::fabs(double(p.val[k]));
+            col[static_cast<size_t>(p.ci[k])] += std::fabs(double(p.val[k]));
+        }
+        row_max = std::max(row_max, rs);
+        const double r = double(p.b[i]) - s;
+        rr += r * r;
+        xx += double(x[i]) * double(x[i]);
+        bb += double(p.b[i]) * double(p.b[i]);
+    }
+    const double anorm = std::sqrt(row_max * *std::max_element(col.begin(), col.end()));
+    return std::sqrt(rr) / (anorm * std::sqrt(xx) + std::sqrt(bb));
+}
+
+// The demo problem: 7-point diffusion with reaction 0.01 on an N^3 grid, b = 1. Its
+// solution grows to ~80-100, so ||A|| ||x|| >> ||b|| and the float accuracy floor of the
+// relative residual rises with N.
+template <class T>
+static Problem<T> make_demo_problem(int N) {
+    auto p = finish<T>(rows_stencil7(N, N, N, 0, 0, 0, 0.01), std::vector<double>(static_cast<size_t>(N) * N * N, 0.0));
+    std::fill(p.b.begin(), p.b.end(), T(1));
+    return p;
+}
+
+// BackwardError: converges (for every method, with the default tolerance), the reported and
+// independently recomputed backward errors are within tolerance, and it never needs more
+// iterations than RelativeResidual at the same tolerance (it is the looser test). SolveInfo
+// carries the backward error for the default criterion too.
+template <class T>
+static void test_backward_error_criterion(Backend& be, Method m) {
+    auto p = (m == Method::ConjugateGradient) ? make_poisson3d<T>(8, 8, 8) : make_stencil7<T>(8, 8, 8, 1.0, -2.0, 0.5, 0.1);
+    SolveOptions rel = opts(m), bwd = opts(m);
+    bwd.criterion = StopCriterion::BackwardError;
+    auto a = solve(be, p, rel);
+    auto b = solve(be, p, bwd);
+    CHECK(a.status == Status::Ok && b.status == Status::Ok);
+    const double eta_a = backward_error(p, a.x), eta_b = backward_error(p, b.x);
+    CHECK_MSG(eta_b <= kResidualSlack * auto_tol<T>(), "backward error %.3e", eta_b);
+    CHECK_MSG(b.info.backward_error <= auto_tol<T>() * (1 + 1e-9), "reported backward error %.3e", b.info.backward_error);
+    CHECK_MSG(std::fabs(b.info.backward_error - eta_b) <= 0.1 * eta_b + 1e-30, "reported %.3e, recomputed %.3e",
+              b.info.backward_error, eta_b);
+    CHECK_MSG(std::fabs(a.info.backward_error - eta_a) <= 0.1 * eta_a + 1e-30, "reported %.3e, recomputed %.3e",
+              a.info.backward_error, eta_a);
+    CHECK_MSG(b.info.iterations <= a.info.iterations, "backward=%d relative=%d", b.info.iterations, a.info.iterations);
+    CHECK(!a.info.stagnated && !b.info.stagnated);
+}
+
+// An unreachable tolerance makes Jacobi / GS stagnate: they stop early with NotConverged and
+// SolveInfo::stagnated instead of running all max_iterations; stagnation_window = 0 restores
+// running to max_iterations. CG / BiCGSTAB may stagnate (via repeated failed confirmations)
+// or run to max_iterations, but never report Ok.
+template <class T>
+static void test_stagnation(Backend& be, Method m) {
+    auto p = make_poisson3d<T>(6, 6, 6);
+    SolveOptions o = opts(m);
+    o.tolerance = is_f32<T> ? 1e-10 : 1e-19;  // well below the precision's accuracy floor
+    auto r = solve(be, p, o);
+    CHECK(r.status == Status::NotConverged);
+    if (m == Method::Jacobi || m == Method::GaussSeidel) {
+        std::printf("    %-13s unreachable tol -> stagnated=%d after %d iterations (window %d)\n", to_string(m),
+                    int(r.info.stagnated), r.info.iterations, o.stagnation_window);
+        CHECK(r.info.stagnated);
+        CHECK_MSG(r.info.iterations < 5 * o.stagnation_window, "iterations %d", r.info.iterations);
+        CHECK(be.last_error().find("stagnated") != std::string::npos);
+        CHECK(all_finite_t(r.x));
+        CHECK(rel_residual(p, r.x) <= kResidualSlack * auto_tol<T>());  // it did get as far as it can
+
+        SolveOptions off = o;
+        off.stagnation_window = 0;
+        off.max_iterations = 3000;
+        auto q = solve(be, p, off);
+        CHECK(q.status == Status::NotConverged && !q.info.stagnated && q.info.iterations == 3000);
+    } else {
+        std::printf("    %-13s unreachable tol -> stagnated=%d after %d iterations\n", to_string(m),
+                    int(r.info.stagnated), r.info.iterations);
+    }
+}
+
+// Steady linear convergence must not be mistaken for stagnation, even with a short window.
+template <class T>
+static void test_no_false_stagnation(Backend& be, Method m) {
+    if (m != Method::Jacobi && m != Method::GaussSeidel) return;
+    auto p = make_poisson3d<T>(8, 8, 8);  // ~100-300 iterations, slow but steady
+    SolveOptions o = opts(m);
+    o.stagnation_window = 20;
+    auto r = solve(be, p, o);
+    CHECK_MSG(r.status == Status::Ok && !r.info.stagnated, "status %s stagnated=%d after %d", to_string(r.status),
+              int(r.info.stagnated), r.info.iterations);
+}
+
+// Float32 beyond the relative-residual accuracy floor (48^3 demo problem, floor ~6e-6):
+// RelativeResidual at 1e-6 cannot be met and stagnates quickly; BackwardError at 1e-6 is met.
+template <class T>
+static void test_float_backward_error_large_grid(Backend& be) {
+    if (!is_f32<T> || !be.supports(Method::GaussSeidel) || be.type() == BackendType::Metal) return;
+    auto p = make_demo_problem<T>(48);
+    SolveOptions rel = opts(Method::GaussSeidel);
+    rel.tolerance = 1e-6;
+    auto a = solve(be, p, rel);
+    std::printf("    gauss-seidel  float 48^3 relative tol=1e-6 -> %s, stagnated=%d, iters=%d, residual=%.2e\n",
+                to_string(a.status), int(a.info.stagnated), a.info.iterations, rel_residual(p, a.x));
+    CHECK(a.status == Status::NotConverged && a.info.stagnated);
+    CHECK(a.info.iterations < 20000);
+
+    SolveOptions bwd = rel;
+    bwd.criterion = StopCriterion::BackwardError;
+    auto b = solve(be, p, bwd);
+    const double eta = backward_error(p, b.x);
+    std::printf("    gauss-seidel  float 48^3 backward tol=1e-6 -> %s, iters=%d, backward error=%.2e, residual=%.2e\n",
+                to_string(b.status), b.info.iterations, eta, rel_residual(p, b.x));
+    CHECK(b.status == Status::Ok);
+    CHECK_MSG(eta <= 1e-6 * 1.01, "backward error %.3e", eta);
+}
+
 // n = 1 is just a division.
 template <class T>
 static void test_n1(Backend& be, Method m) {
@@ -657,6 +780,8 @@ static void test_invalid_args(Backend& be) {
     o.tolerance = std::nan("");        CHECK(expect_invalid(good, b.data(), x.data(), o));
     o.tolerance = std::numeric_limits<double>::infinity(); CHECK(expect_invalid(good, b.data(), x.data(), o));
     o = SolveOptions(); o.max_iterations = -1; CHECK(expect_invalid(good, b.data(), x.data(), o));
+    o = SolveOptions(); o.stagnation_window = -1; CHECK(expect_invalid(good, b.data(), x.data(), o));
+    o = SolveOptions(); o.criterion = static_cast<StopCriterion>(7); CHECK(expect_invalid(good, b.data(), x.data(), o));
     CHECK(!be.last_error().empty());
 
     // A valid matrix with no stored entries at all (all-zero A) and nnz == 0 must not crash.
@@ -716,6 +841,9 @@ static void run_precision_suite(Backend& be) {
         test_never_claims_false_convergence<T>(be, m);
         test_duplicate_entries<T>(be, m);
         test_matches_cpu_reference<T>(be, m);
+        test_backward_error_criterion<T>(be, m);
+        test_stagnation<T>(be, m);
+        test_no_false_stagnation<T>(be, m);
         if (m == Method::Jacobi || m == Method::GaussSeidel) {
             test_row_scaling_invariance<T>(be, m);
             test_zero_diagonal<T>(be, m);
@@ -737,6 +865,7 @@ static void run_precision_suite(Backend& be) {
     test_invalid_args<T>(be);
     test_nonfinite_rhs<T>(be);
     test_float_gs_large_grid<T>(be);
+    test_float_backward_error_large_grid<T>(be);
 }
 
 // ---------------------------------------------------------------------------

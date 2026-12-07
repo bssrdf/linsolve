@@ -57,6 +57,11 @@ bool validate_args(const CsrMatrix<T>& A, const T* b, const T* x, const SolveOpt
     if (static_cast<const void*>(b) == static_cast<const void*>(x)) { msg = "x must not alias b"; return false; }
     if (!(o.tolerance >= 0.0) || std::isinf(o.tolerance)) { msg = "tolerance must be finite and >= 0"; return false; }
     if (o.max_iterations < 0) { msg = "max_iterations must be >= 0"; return false; }
+    if (o.stagnation_window < 0) { msg = "stagnation_window must be >= 0"; return false; }
+    if (o.criterion != StopCriterion::RelativeResidual && o.criterion != StopCriterion::BackwardError) {
+        msg = "unknown stop criterion";
+        return false;
+    }
 
     const int n = A.n;
     if (A.row_ptr[0] != 0) { msg = "row_ptr[0] must be 0"; return false; }
@@ -140,17 +145,39 @@ inline Coloring compute_coloring(int n, const int* row_ptr, const int* col_idx) 
     return out;
 }
 
+// sqrt(||A||_1 ||A||_inf), an upper bound on ||A||_2 (tight for e.g. a 7-point
+// stencil). Entries are taken in absolute value one by one, so duplicates can
+// only make it larger. Used by the backward-error criterion and SolveInfo.
+template <class T>
+double matrix_norm_estimate(const CsrMatrix<T>& A) {
+    std::vector<double> col(static_cast<size_t>(A.n), 0.0);
+    double row_max = 0.0;
+    for (int i = 0; i < A.n; ++i) {
+        double rs = 0.0;
+        for (int k = A.row_ptr[i]; k < A.row_ptr[i + 1]; ++k) {
+            const double a = std::fabs(static_cast<double>(A.values[k]));
+            rs += a;
+            col[static_cast<size_t>(A.col_idx[k])] += a;
+        }
+        row_max = std::max(row_max, rs);
+    }
+    const double col_max = col.empty() ? 0.0 : *std::max_element(col.begin(), col.end());
+    return std::sqrt(row_max * col_max);
+}
+
 // What a backend needs to build its Ops engine.
 template <class T>
 struct SparseSystem {
     CsrMatrix<T> A;
     std::vector<T> inv_diag;  // filled for Jacobi / Gauss-Seidel
     Coloring coloring;        // filled for Gauss-Seidel
+    double anorm = 0.0;       // matrix_norm_estimate(A)
 };
 
 template <class T>
 Status prepare(const CsrMatrix<T>& A, const SolveOptions& o, SparseSystem<T>& sys, std::string& err) {
     sys.A = A;
+    sys.anorm = matrix_norm_estimate(A);
     if (o.method == Method::Jacobi || o.method == Method::GaussSeidel) {
         if (!inverse_diagonal(A, sys.inv_diag)) {
             err = "zero, missing or non-finite diagonal entry: Jacobi / Gauss-Seidel need a nonzero diagonal";
@@ -178,21 +205,84 @@ inline Status diverged(std::string& err) {
     return Status::NotConverged;
 }
 
+// The stopping test, shared by all methods: ||r|| <= threshold, where the
+// threshold is tol ||b|| (RelativeResidual) or tol (||A|| ||x|| + ||b||)
+// (BackwardError, needs ||x||: one dot product per evaluation).
+struct StopTest {
+    double bnorm = 0.0;
+    double tol = 0.0;
+    double anorm = 0.0;
+    bool backward = false;
+
+    template <class Ops>
+    double threshold(Ops& ops) const {
+        if (!backward) return tol * bnorm;
+        return tol * (anorm * std::sqrt(ops.dot(kX, kX)) + bnorm);
+    }
+};
+
+// Detects a residual that has stopped improving (typically: the requested
+// tolerance is below the floating-point accuracy limit of the problem).
+// "Improving" means beating the best residual so far by 0.1%; tiny gains from
+// rounding noise around the limit do not count.
+struct StallTracker {
+    static constexpr double kGain = 1e-3;
+    static constexpr int kKrylovRestarts = 5;
+
+    int window = 0;  // 0: disabled
+    double best = HUGE_VAL;
+    int best_it = 0;
+    int restarts_without_gain = 0;
+
+    bool improves(double rn) const { return rn < best * (1.0 - kGain); }
+
+    // Jacobi / Gauss-Seidel: called with the true residual every iteration.
+    bool stalled_at(int it, double rn) {
+        if (improves(rn)) {
+            best = rn;
+            best_it = it;
+        }
+        return window > 0 && it - best_it >= window;
+    }
+    // CG / BiCGSTAB: called with the true residual each time the recursive
+    // residual claimed convergence but the true one did not confirm it.
+    bool stalled_after_restart(double rn) {
+        if (improves(rn)) {
+            best = rn;
+            restarts_without_gain = 0;
+        } else {
+            ++restarts_without_gain;
+        }
+        return window > 0 && restarts_without_gain >= kKrylovRestarts;
+    }
+};
+
+inline Status stagnated(double rn, double bnorm, int it, SolveInfo& info, std::string& err) {
+    info.stagnated = true;
+    err = "residual stagnated at relative residual " + sci(rn / bnorm) + " after " + std::to_string(it) +
+          " iterations without reaching the tolerance; this is likely the floating-point accuracy limit for this "
+          "problem (use double precision, a looser tolerance, or StopCriterion::BackwardError)";
+    return Status::NotConverged;
+}
+
 // ---------------------------------------------------------------------------
 // Jacobi (GaussSeidel == false) and multicolor Gauss-Seidel (true).
 // The residual is formed from the current iterate before each update, so the
 // stopping test is on the true residual of the iterate that gets returned.
 // ---------------------------------------------------------------------------
 template <bool GaussSeidel, class Ops>
-Status stationary(Ops& ops, double bnorm, double thr, int max_iter, SolveInfo& info, std::string& err) {
+Status stationary(Ops& ops, const StopTest& st, StallTracker& stall, int max_iter, SolveInfo& info,
+                  std::string& err) {
+    const double bnorm = st.bnorm;
     for (int it = 0;; ++it) {
         ops.residual(kR, kX, kB);
         const double rn = std::sqrt(ops.dot(kR, kR));
         info.iterations = it;
         info.relative_residual = rn / bnorm;
-        if (rn <= thr) return Status::Ok;
+        if (rn <= st.threshold(ops)) return Status::Ok;
         if (!std::isfinite(rn)) return diverged(err);
         if (it >= max_iter) return give_up(rn, bnorm, max_iter, err);
+        if (stall.stalled_at(it, rn)) return stagnated(rn, bnorm, it, info, err);
         if constexpr (GaussSeidel)
             ops.gs_sweep(kX, kB);
         else
@@ -206,22 +296,24 @@ Status stationary(Ops& ops, double bnorm, double thr, int max_iter, SolveInfo& i
 // convergence the true residual is recomputed; if they disagree, restart.
 // ---------------------------------------------------------------------------
 template <class Ops>
-Status conjugate_gradient(Ops& ops, double bnorm, double thr, int max_iter, SolveInfo& info, std::string& err) {
+Status conjugate_gradient(Ops& ops, const StopTest& st, StallTracker& stall, int max_iter, SolveInfo& info,
+                          std::string& err) {
+    const double bnorm = st.bnorm;
     ops.residual(kR, kX, kB);
     ops.copy(kP, kR);
     double rs = ops.dot(kR, kR);
 
     for (int it = 0;;) {
         double rn = std::sqrt(rs);
+        const double thr = st.threshold(ops);
         if (rn <= thr) {
-            ops.residual(kR, kX, kB);  // confirm with the true residual
+            ops.residual(kR, kX, kB);  // confirm with the true residual (x unchanged, so thr still holds)
             const double rs_true = ops.dot(kR, kR);
             rn = std::sqrt(rs_true);
-            if (rn <= thr) {
-                info.iterations = it;
-                info.relative_residual = rn / bnorm;
-                return Status::Ok;
-            }
+            info.iterations = it;
+            info.relative_residual = rn / bnorm;
+            if (rn <= thr) return Status::Ok;
+            if (stall.stalled_after_restart(rn)) return stagnated(rn, bnorm, it, info, err);
             ops.copy(kP, kR);  // restart from the true residual
             rs = rs_true;
         }
@@ -253,7 +345,8 @@ Status conjugate_gradient(Ops& ops, double bnorm, double thr, int max_iter, Solv
 // method restarts (new shadow residual) if the two disagree.
 // ---------------------------------------------------------------------------
 template <class Ops>
-Status bicgstab(Ops& ops, double bnorm, double thr, int max_iter, SolveInfo& info, std::string& err) {
+Status bicgstab(Ops& ops, const StopTest& st, StallTracker& stall, int max_iter, SolveInfo& info, std::string& err) {
+    const double bnorm = st.bnorm;
     auto restart = [&] {
         ops.copy(kU, kR);  // shadow residual
         ops.zero(kP);
@@ -266,15 +359,15 @@ Status bicgstab(Ops& ops, double bnorm, double thr, int max_iter, SolveInfo& inf
 
     for (int it = 0;;) {
         double rn = std::sqrt(rr);
+        const double thr = st.threshold(ops);
         if (rn <= thr) {
-            ops.residual(kR, kX, kB);  // confirm with the true residual
+            ops.residual(kR, kX, kB);  // confirm with the true residual (x unchanged, so thr still holds)
             const double rr_true = ops.dot(kR, kR);
             rn = std::sqrt(rr_true);
-            if (rn <= thr) {
-                info.iterations = it;
-                info.relative_residual = rn / bnorm;
-                return Status::Ok;
-            }
+            info.iterations = it;
+            info.relative_residual = rn / bnorm;
+            if (rn <= thr) return Status::Ok;
+            if (stall.stalled_after_restart(rn)) return stagnated(rn, bnorm, it, info, err);
             restart();
             rho_old = alpha = omega = 1.0;
             rr = rr_true;
@@ -339,8 +432,10 @@ Status bicgstab(Ops& ops, double bnorm, double thr, int max_iter, SolveInfo& inf
 // Common driver: load b, handle b == 0, set up the initial guess, run the
 // selected method, and always write the last iterate back to x.
 // ---------------------------------------------------------------------------
+// anorm: matrix_norm_estimate(A), from SparseSystem::anorm.
 template <class T, class Ops>
-Status drive(Ops& ops, const SolveOptions& o, int n, const T* b, T* x, SolveInfo& info, std::string& err) {
+Status drive(Ops& ops, const SolveOptions& o, int n, double anorm, const T* b, T* x, SolveInfo& info,
+             std::string& err) {
     info = SolveInfo{};
     const double tol = o.tolerance > 0.0 ? o.tolerance : default_tolerance<T>();
     const int max_iter = o.max_iterations > 0 ? o.max_iterations : default_max_iterations(o.method, n);
@@ -361,14 +456,23 @@ Status drive(Ops& ops, const SolveOptions& o, int n, const T* b, T* x, SolveInfo
     else
         ops.zero(kX);
 
-    const double thr = tol * bnorm;
+    StopTest st;
+    st.bnorm = bnorm;
+    st.tol = tol;
+    st.anorm = anorm;
+    st.backward = o.criterion == StopCriterion::BackwardError;
+    StallTracker stall;
+    stall.window = o.stagnation_window;
+
     Status s = Status::Unsupported;
     switch (o.method) {
-        case Method::Jacobi:            s = stationary<false>(ops, bnorm, thr, max_iter, info, err); break;
-        case Method::GaussSeidel:       s = stationary<true>(ops, bnorm, thr, max_iter, info, err); break;
-        case Method::ConjugateGradient: s = conjugate_gradient(ops, bnorm, thr, max_iter, info, err); break;
-        case Method::BiCGSTAB:          s = bicgstab(ops, bnorm, thr, max_iter, info, err); break;
+        case Method::Jacobi:            s = stationary<false>(ops, st, stall, max_iter, info, err); break;
+        case Method::GaussSeidel:       s = stationary<true>(ops, st, stall, max_iter, info, err); break;
+        case Method::ConjugateGradient: s = conjugate_gradient(ops, st, stall, max_iter, info, err); break;
+        case Method::BiCGSTAB:          s = bicgstab(ops, st, stall, max_iter, info, err); break;
     }
+    const double xnorm = std::sqrt(ops.dot(kX, kX));
+    info.backward_error = info.relative_residual * bnorm / (anorm * xnorm + bnorm);
     ops.store(kX, x);
     return s;
 }
